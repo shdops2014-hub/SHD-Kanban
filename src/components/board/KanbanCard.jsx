@@ -9,6 +9,7 @@ export default function KanbanCard({ project, onClick }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: project.projectId })
   const prefetchProject = useStore((s) => s.prefetchProject)
+  const markReviewed = useStore((s) => s.markReviewed)
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -31,12 +32,26 @@ export default function KanbanCard({ project, onClick }) {
       style={style}
       {...attributes}
       {...listeners}
-      onClick={onClick}
+      onClick={(e) => {
+        if (project.needsReview) markReviewed(project.projectId)
+        onClick(e)
+      }}
       onMouseEnter={() => prefetchProject(project.projectId)}
-      className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm hover:shadow-md transition-shadow cursor-pointer select-none"
+      className={`relative bg-white rounded-xl border p-4 shadow-sm hover:shadow-md transition-shadow cursor-pointer select-none ${
+        project.needsReview ? 'border-red-500 ring-1 ring-red-500' : 'border-gray-200'
+      }`}
     >
+      {project.needsReview && (
+        <span
+          title="New project: open to check the details"
+          aria-label="New project"
+          className="absolute top-2 right-2 flex items-center justify-center w-5 h-5 rounded-full bg-red-500 text-white text-xs font-bold"
+        >
+          !
+        </span>
+      )}
       {/* Project title */}
-      <p className="font-semibold text-shd-dark text-sm leading-snug mb-1 truncate">
+      <p className="font-semibold text-shd-dark text-sm leading-snug mb-1 truncate pr-6">
         {project.projectTitle || 'Untitled Project'}
       </p>
 

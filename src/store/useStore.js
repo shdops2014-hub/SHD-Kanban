@@ -108,6 +108,17 @@ const useStore = create((set, get) => ({
     }
   },
 
+  // Clear the "new" highlight once someone opens the card
+  markReviewed: async (projectId) => {
+    get().patchProject(projectId, { needsReview: false })
+    try {
+      const res = await api.markReviewed(projectId)
+      if (!res.success) throw new Error(res.error)
+    } catch {
+      get().patchProject(projectId, { needsReview: true })
+    }
+  },
+
   // ── Delete ────────────────────────────────────────────────────────────────
   removeProject: async (projectId) => {
     const prev = get().projects

@@ -31,6 +31,8 @@ export const createProject = (data) => post('createProject', data)
 export const updateProject = (projectId, data) =>
   post('updateProject', { projectId, ...data })
 
+export const markReviewed = (projectId) => post('markReviewed', { projectId })
+
 export const deleteProject = (projectId) => post('deleteProject', { projectId })
 
 // ── Subtasks ──────────────────────────────────────────────────────────────────

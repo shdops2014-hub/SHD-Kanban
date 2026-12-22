@@ -52,6 +52,7 @@ function doPost(e) {
     if      (action === 'createProject')  result = createProject(body);
     else if (action === 'updateProject')  result = updateProject(body);
     else if (action === 'deleteProject')  result = deleteProject(body.projectId);
+    else if (action === 'markReviewed')   result = markReviewed(body.projectId);
     else if (action === 'createSubtask')  result = createSubtask(body);
     else if (action === 'updateSubtask')  result = updateSubtask(body);
     else if (action === 'deleteSubtask')  result = deleteSubtask(body.subtaskId);
@@ -83,7 +84,7 @@ var PROJECT_COLS = [
   'dateReceived','startDate','targetDate','lastUpdated',
   'assignee','sortOrder',
   'invoiced','invoiceAmount','invoiceNumber',
-  'closingNotes','completedAt'
+  'closingNotes','completedAt','needsReview'
 ];
 
 // Format a cell value that may be a Date object into a YYYY-MM-DD string.
@@ -91,13 +92,26 @@ var PROJECT_COLS = [
 function formatDateCell(val) {
   if (!val) return '';
   if (val instanceof Date) {
-    var y = val.getFullYear();
-    var m = ('0' + (val.getMonth() + 1)).slice(-2);
-    var d = ('0' + val.getDate()).slice(-2);
+    // Use UTC methods — Google Sheets stores dates as midnight UTC, so local
+    // timezone methods (getDate etc.) shift the date back by the UTC offset
+    // (e.g. UTC-4 turns 2026-05-22T00:00:00Z into May 21 locally).
+    var y = val.getUTCFullYear();
+    var m = ('0' + (val.getUTCMonth() + 1)).slice(-2);
+    var d = ('0' + val.getUTCDate()).slice(-2);
     return y + '-' + m + '-' + d;
   }
   // Already a string — strip any trailing time component just in case
   return String(val).split('T')[0];
+}
+
+// Write a date value as a plain text string so Sheets never converts it to a
+// Date serial (which causes timezone drift on every read/write cycle).
+function setDateText(sheet, rowNum, col, dateStr) {
+  var range = sheet.getRange(rowNum, col);
+  if (!dateStr) { range.setValue(''); return; }
+  var clean = String(dateStr).split('T')[0]; // strip any time component
+  range.setNumberFormat('@STRING@');          // force text — prevents Date conversion
+  range.setValue(clean);
 }
 
 function rowToProject(row) {
@@ -111,6 +125,7 @@ function rowToProject(row) {
   obj.sortOrder     = parseInt(obj.sortOrder)        || 0;
   obj.invoiced      = obj.invoiced === true || obj.invoiced === 'TRUE';
   obj.invoiceAmount = parseFloat(obj.invoiceAmount) || 0;
+  obj.needsReview   = obj.needsReview === true || obj.needsReview === 'TRUE';
   // Ensure date fields are always YYYY-MM-DD strings, never raw Date objects
   obj.dateReceived  = formatDateCell(obj.dateReceived);
   obj.startDate     = formatDateCell(obj.startDate);
@@ -216,9 +231,15 @@ function createProject(body) {
     parseFloat(body.invoiceAmount) || 0,
     body.invoiceNumber || '',
     body.closingNotes  || '',
-    body.stage === 'Completed / Archived' ? now : ''
+    body.stage === 'Completed / Archived' ? now : '',
+    true // needsReview: highlighted until someone opens the card
   ];
   sheet.appendRow(row);
+  // Fix up date cells as plain text so Sheets never converts them to Date serials
+  var newRowNum = sheet.getLastRow();
+  setDateText(sheet, newRowNum, PROJECT_COLS.indexOf('dateReceived') + 1, body.dateReceived || '');
+  setDateText(sheet, newRowNum, PROJECT_COLS.indexOf('startDate')    + 1, body.startDate    || '');
+  setDateText(sheet, newRowNum, PROJECT_COLS.indexOf('targetDate')   + 1, body.targetDate   || '');
   return rowToProject(row);
 }
 
@@ -236,11 +257,19 @@ function updateProject(body) {
         'invoiced','invoiceAmount','invoiceNumber',
         'closingNotes'
       ];
+      // Date fields are stored as plain text to prevent Sheets timezone drift
+      var DATE_FIELDS = ['dateReceived', 'startDate', 'targetDate'];
       for (var u = 0; u < updatable.length; u++) {
         var key = updatable[u];
         if (body[key] !== undefined) {
           var col = PROJECT_COLS.indexOf(key) + 1;
-          if (col > 0) sheet.getRange(rowNum, col).setValue(body[key]);
+          if (col > 0) {
+            if (DATE_FIELDS.indexOf(key) >= 0) {
+              setDateText(sheet, rowNum, col, body[key]);
+            } else {
+              sheet.getRange(rowNum, col).setValue(body[key]);
+            }
+          }
         }
       }
       var q = parseFloat(body.quotedAmount !== undefined ? body.quotedAmount : values[i][9]) || 0;
@@ -256,10 +285,34 @@ function updateProject(body) {
           sheet.getRange(rowNum, completedAtCol).setValue(new Date().toISOString());
         }
       }
+      // Keep the Drive folder name in step when the client or title changes
+      var newCustomer = body.customerName !== undefined ? body.customerName : values[i][2];
+      var newTitle    = body.projectTitle !== undefined ? body.projectTitle : values[i][3];
+      if (newCustomer !== values[i][2] || newTitle !== values[i][3]) {
+        try {
+          var folder = findProjectFolder(DriveApp.getFolderById(getConfig('driveFolderId')), body.projectId);
+          if (folder) folder.setName(projectFolderName(body.projectId, newCustomer, newTitle));
+        } catch (e) {
+          Logger.log('Folder rename failed: ' + e.message); // never block the save
+        }
+      }
       return rowToProject(sheet.getRange(rowNum, 1, 1, PROJECT_COLS.length).getValues()[0]);
     }
   }
   throw new Error('Project not found: ' + body.projectId);
+}
+
+// Writes only the review flag, so opening a card does not count as an update.
+function markReviewed(projectId) {
+  var sheet = getSheet('Projects');
+  var values = sheet.getDataRange().getValues();
+  for (var i = 1; i < values.length; i++) {
+    if (values[i][0] === projectId) {
+      sheet.getRange(i + 1, PROJECT_COLS.indexOf('needsReview') + 1).setValue(false);
+      return { reviewed: true };
+    }
+  }
+  throw new Error('Project not found: ' + projectId);
 }
 
 function deleteProject(projectId) {
@@ -324,16 +377,53 @@ function deleteSubtask(subtaskId) {
 
 // --- IMAGES ---
 
+// Folder name: "Client Name - Project Title (proj_xxxxxxxx)".
+// The ID keeps folders unique and lets us find them again after a name change.
+function projectFolderName(projectId, customerName, projectTitle) {
+  var label = [customerName, projectTitle]
+    .map(function (s) { return String(s || '').trim(); })
+    .filter(function (s) { return s; })
+    .join(' - ');
+  return label ? label + ' (' + projectId + ')' : projectId;
+}
+
+// Matches both old folders (named by ID only) and renamed ones.
+function findProjectFolder(parentFolder, projectId) {
+  var folders = parentFolder.getFolders();
+  while (folders.hasNext()) {
+    var folder = folders.next();
+    var name = folder.getName();
+    if (name === projectId || name.indexOf('(' + projectId + ')') !== -1) return folder;
+  }
+  return null;
+}
+
+// Run once from the Apps Script editor to rename the folders that already exist.
+// Safe to run again.
+function renameAllProjectFolders() {
+  var parentFolder = DriveApp.getFolderById(getConfig('driveFolderId'));
+  var rows = getSheet('Projects').getDataRange().getValues().slice(1);
+  for (var i = 0; i < rows.length; i++) {
+    if (!rows[i][0]) continue;
+    var folder = findProjectFolder(parentFolder, rows[i][0]);
+    if (!folder) continue; // project has no images yet
+    var newName = projectFolderName(rows[i][0], rows[i][2], rows[i][3]);
+    if (folder.getName() !== newName) {
+      Logger.log(folder.getName() + ' -> ' + newName);
+      folder.setName(newName);
+    }
+  }
+}
+
 function uploadImage(body) {
   var folderId = getConfig('driveFolderId');
   if (!folderId) throw new Error('driveFolderId not set in Config tab');
   var parentFolder = DriveApp.getFolderById(folderId);
-  var projectFolder;
-  var folders = parentFolder.getFoldersByName(body.projectId);
-  if (folders.hasNext()) {
-    projectFolder = folders.next();
-  } else {
-    projectFolder = parentFolder.createFolder(body.projectId);
+  var projectFolder = findProjectFolder(parentFolder, body.projectId);
+  if (!projectFolder) {
+    var rows = getSheet('Projects').getDataRange().getValues();
+    var match = rows.filter(function (r) { return r[0] === body.projectId; })[0] || [];
+    projectFolder = parentFolder.createFolder(projectFolderName(body.projectId, match[2], match[3]));
   }
   var ext = body.fileName.split('.').pop();
   var baseName = body.fileName.replace(/\.[^.]+$/, '');
